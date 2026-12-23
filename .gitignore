@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Java
+.java/target/
+target/
+*.class
+
+# Go
+*.exe
+*.test
+*.out
+/bin/
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+
+# VS Code / JetBrains
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs and local data
+*.log
+data/
+
+# WorkBuddy local workspace records
+.workbuddy/

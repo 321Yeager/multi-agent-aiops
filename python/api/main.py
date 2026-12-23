@@ -1,0 +1,371 @@
+"""FastAPI 主入口 — AIOps 多 Agent 系统 API
+
+提供 REST API 用于：
+1. 触发事件处理工作流
+2. 查询工作流状态和历史
+3. 查看知识图谱拓扑
+4. 运行异常检测 Demo
+5. Prometheus 指标暴露
+"""
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from config.settings import settings
+from core.event_bus import InMemoryEventBus
+from core.orchestrator import Orchestrator
+from core.knowledge_graph import create_demo_knowledge_graph, InMemoryKnowledgeGraph
+from models.events import IncidentState, Severity
+from models.time_series import EnsembleDetector, generate_demo_metrics
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+event_bus = InMemoryEventBus()
+orchestrator: Optional[Orchestrator] = None
+knowledge_graph: Optional[InMemoryKnowledgeGraph] = None
+incident_history: list[dict[str, Any]] = []
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global orchestrator, knowledge_graph
+
+    await event_bus.start()
+    orchestrator = Orchestrator(event_bus, config=settings)
+    knowledge_graph = create_demo_knowledge_graph()
+
+    logger.info("AIOps Multi-Agent System started")
+    yield
+
+    await event_bus.stop()
+    logger.info("AIOps Multi-Agent System stopped")
+
+
+app = FastAPI(
+    title="Multi-Agent AIOps System",
+    description="企业级多 Agent 智能运维系统 API",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=None,
+    openapi_tags=[
+        {"name": "系统", "description": "服务介绍与健康检查"},
+        {"name": "故障处理", "description": "触发并查询多 Agent 故障处理流程"},
+        {"name": "服务拓扑", "description": "查询服务依赖关系与故障影响范围"},
+        {"name": "异常检测", "description": "使用多种算法检测指标异常"},
+        {"name": "Agent 状态", "description": "查看工作流节点与事件总线状态"},
+    ],
+)
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+
+
+@app.get("/docs", include_in_schema=False)
+async def swagger_ui():
+    """使用本地静态资源，避免 Swagger UI 依赖境外 CDN。"""
+    response = get_swagger_ui_html(
+        openapi_url=app.openapi_url,
+        title=f"{app.title} - 中文接口文档",
+        swagger_js_url="/static/swagger-ui/swagger-ui-bundle.js",
+        swagger_css_url="/static/swagger-ui/swagger-ui.css",
+        swagger_favicon_url="/static/swagger-ui/favicon.png",
+        oauth2_redirect_url=app.swagger_ui_oauth2_redirect_url,
+    )
+    response.body = response.body.replace(
+        b"</body>",
+        b'<script src="/static/swagger-ui/swagger-ui-zh.js"></script></body>',
+    )
+    response.headers["content-length"] = str(len(response.body))
+    return response
+
+
+class TriggerRequest(BaseModel):
+    metric_name: Optional[str] = Field(
+        None, title="指标名称", description="例如 cpu_usage；不传则使用默认演示告警"
+    )
+    metric_value: Optional[float] = Field(
+        None, title="指标当前值", description="指标的实际观测值"
+    )
+    target_service: Optional[str] = Field(
+        None, title="目标服务", description="发生故障的服务名称，例如 order-service"
+    )
+    labels: Optional[dict[str, str]] = Field(
+        None, title="附加标签", description="可用于标识环境、实例等信息的键值对"
+    )
+
+
+class MetricDataRequest(BaseModel):
+    values: list[float] = Field(
+        ..., title="历史指标数据", description="按时间顺序排列的历史观测值，建议至少提供 20 个数据点"
+    )
+    current_value: float = Field(
+        ..., title="待检测值", description="需要判断是否异常的最新观测值"
+    )
+
+
+@app.get("/", tags=["系统"], summary="获取服务信息", description="返回服务名称、版本和四个协作 Agent 的信息。")
+async def root():
+    return {
+        "service": "Multi-Agent AIOps System",
+        "version": "1.0.0",
+        "agents": ["monitor", "rca", "heal", "change"],
+        "status": "running",
+    }
+
+
+@app.post(
+    "/api/v1/incidents/trigger",
+    tags=["故障处理"],
+    summary="触发故障处理流程",
+    description="依次运行监控、根因分析、自愈方案和变更审批。请求体可省略，省略时使用默认 CPU 告警演示。",
+    response_description="故障处理结果与各节点执行状态",
+)
+async def trigger_incident(request: TriggerRequest | None = None):
+    """触发一次完整的故障处理工作流"""
+    metadata = {}
+    if request and request.metric_name:
+        metadata["metric_data"] = {
+            "metric_name": request.metric_name,
+            "value": request.metric_value,
+            "service": request.target_service or "unknown",
+            "labels": request.labels or {},
+        }
+
+    state = await orchestrator.run(metadata=metadata)
+
+    result = {
+        "incident_id": state.incident_id,
+        "status": state.status,
+        "alert": _serialize_alert(state),
+        "rca": _serialize_rca(state),
+        "heal": _serialize_heal(state),
+        "change": _serialize_change(state),
+        "workflow": orchestrator.get_workflow_status(),
+    }
+
+    incident_history.append(result)
+    return result
+
+
+@app.get(
+    "/api/v1/incidents",
+    tags=["故障处理"],
+    summary="查询故障处理历史",
+    description="返回本次服务运行期间已处理的故障，最多显示最近 50 条。",
+    response_description="故障总数与最近的故障记录",
+)
+async def list_incidents():
+    """查看事件处理历史"""
+    return {"total": len(incident_history), "incidents": incident_history[-50:]}
+
+
+@app.get(
+    "/api/v1/incidents/{incident_id}",
+    tags=["故障处理"],
+    summary="查询单个故障详情",
+    description="根据故障编号查询告警、根因、修复方案和审批结果。",
+    responses={404: {"description": "未找到该故障编号"}},
+    response_description="指定故障的完整处理结果",
+)
+async def get_incident(incident_id: str):
+    """查看单个事件详情"""
+    for inc in incident_history:
+        if inc["incident_id"] == incident_id:
+            return inc
+    raise HTTPException(status_code=404, detail="Incident not found")
+
+
+@app.get(
+    "/api/v1/topology",
+    tags=["服务拓扑"],
+    summary="查询服务拓扑",
+    description="返回演示知识图谱中的服务、节点和依赖关系概览。",
+    response_description="服务拓扑概览",
+)
+async def get_topology():
+    """查看知识图谱服务拓扑"""
+    if not knowledge_graph:
+        raise HTTPException(status_code=503, detail="Knowledge graph not initialized")
+
+    return knowledge_graph.get_topology_summary()
+
+
+@app.get(
+    "/api/v1/topology/{service}/dependencies",
+    tags=["服务拓扑"],
+    summary="查询服务依赖与影响范围",
+    description="返回目标服务的直接依赖、依赖它的服务、影响评分和依赖路径。",
+    response_description="服务依赖详情与故障影响范围",
+)
+async def get_service_dependencies(service: str):
+    """查看某服务的依赖链"""
+    if not knowledge_graph:
+        raise HTTPException(status_code=503, detail="Knowledge graph not initialized")
+
+    deps = knowledge_graph.get_dependencies(service)
+    dependents = knowledge_graph.get_dependents(service)
+    impact = knowledge_graph.compute_impact_score(service)
+    paths = knowledge_graph.bfs_trace(service)
+
+    return {
+        "service": service,
+        "direct_dependencies": deps,
+        "depended_by": dependents,
+        "impact_score": round(impact, 3),
+        "dependency_paths": paths[:10],
+    }
+
+
+@app.post(
+    "/api/v1/anomaly/detect",
+    tags=["异常检测"],
+    summary="检测指标异常",
+    description="联合使用 3-Sigma、EWMA 和 Isolation Forest 三种算法，至少两种算法判为异常时才判定为异常。",
+    response_description="异常判定、综合得分与各算法结果",
+)
+async def detect_anomaly(request: MetricDataRequest):
+    """运行异常检测 Demo"""
+    detector = EnsembleDetector(
+        min_votes=settings.anomaly_min_votes,
+        sigma_threshold=settings.anomaly_sigma_threshold,
+        ewma_alpha=settings.anomaly_ewma_alpha,
+        ewma_threshold=settings.anomaly_ewma_threshold,
+    )
+    is_anomaly, score, results = detector.detect(request.values, request.current_value)
+
+    return {
+        "is_anomaly": is_anomaly,
+        "score": score,
+        "current_value": request.current_value,
+        "algorithm_results": [
+            {
+                "algorithm": r.algorithm,
+                "is_anomaly": r.is_anomaly,
+                "score": r.score,
+                "expected_value": r.expected_value,
+                "detail": r.detail,
+            }
+            for r in results
+        ],
+    }
+
+
+@app.get(
+    "/api/v1/anomaly/demo",
+    tags=["异常检测"],
+    summary="运行异常检测演示",
+    description="自动生成包含异常点的指标数据，并返回算法检测到的异常列表。",
+    response_description="演示数据总量与检测结果",
+)
+async def anomaly_detection_demo():
+    """异常检测演示：自动生成数据并检测"""
+    values, labels = generate_demo_metrics(200, inject_anomaly=True)
+
+    detector = EnsembleDetector(
+        min_votes=settings.anomaly_min_votes,
+        sigma_threshold=settings.anomaly_sigma_threshold,
+        ewma_alpha=settings.anomaly_ewma_alpha,
+        ewma_threshold=settings.anomaly_ewma_threshold,
+    )
+    anomalies_found = []
+
+    for i in range(50, len(values)):
+        history = values[:i]
+        current = values[i]
+        is_anomaly, score, _ = detector.detect(history, current)
+        if is_anomaly:
+            anomalies_found.append({
+                "index": i,
+                "value": round(current, 2),
+                "score": round(score, 3),
+                "actual_anomaly": labels[i] == 1.0,
+            })
+
+    return {
+        "total_points": len(values),
+        "anomalies_detected": len(anomalies_found),
+        "anomalies": anomalies_found,
+    }
+
+
+@app.get(
+    "/api/v1/agents/status",
+    tags=["Agent 状态"],
+    summary="查询 Agent 工作流状态",
+    description="返回各工作流节点的执行状态和事件总线中的事件数量。",
+    response_description="工作流节点与事件统计",
+)
+async def get_agent_status():
+    """查看所有 Agent 状态"""
+    return {
+        "workflow_nodes": orchestrator.get_workflow_status() if orchestrator else [],
+        "event_log_size": len(event_bus.get_event_log()) if hasattr(event_bus, "get_event_log") else 0,
+    }
+
+
+@app.get(
+    "/health",
+    tags=["系统"],
+    summary="健康检查",
+    description="用于判断服务是否正常运行，返回当前健康状态和 UTC 时间。",
+    response_description="服务健康状态",
+)
+async def health_check():
+    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+
+
+def _serialize_alert(state: IncidentState) -> Optional[dict]:
+    if not state.alert_event:
+        return None
+    return {
+        "name": state.alert_event.alert_name,
+        "severity": state.alert_event.severity.value,
+        "service": state.alert_event.target_service,
+        "metric": state.alert_event.metric_name,
+        "value": state.alert_event.metric_value,
+    }
+
+
+def _serialize_rca(state: IncidentState) -> Optional[dict]:
+    if not state.rca_event:
+        return None
+    return {
+        "root_cause": state.rca_event.root_cause,
+        "confidence": state.rca_event.confidence,
+        "affected_services": state.rca_event.affected_services[:5],
+        "suggested_actions": state.rca_event.suggested_actions,
+    }
+
+
+def _serialize_heal(state: IncidentState) -> Optional[dict]:
+    if not state.heal_event:
+        return None
+    return {
+        "action": state.heal_event.action_type,
+        "level": state.heal_event.heal_level.value,
+        "blast_radius": state.heal_event.blast_radius,
+        "dry_run": state.heal_event.dry_run_result,
+        "result": state.heal_event.execution_result,
+    }
+
+
+def _serialize_change(state: IncidentState) -> Optional[dict]:
+    if not state.change_event:
+        return None
+    return {
+        "status": state.change_event.approval_status,
+        "risk_score": state.change_event.risk_score,
+        "approver": state.change_event.approver,
+        "reason": state.change_event.reason,
+    }

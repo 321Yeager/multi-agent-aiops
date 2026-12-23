@@ -1,0 +1,71 @@
+"""AIOps 多 Agent 系统全局配置"""
+
+from pathlib import Path
+from typing import Literal, Optional
+
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    app_name: str = "Multi-Agent AIOps"
+    debug: bool = False
+
+    # 持久化：P0-02 接入 PostgreSQL 后使用；为空时继续使用内存状态
+    database_url: Optional[str] = None
+
+    # 事件总线：当前仅实现内存后端，未实现的分支应在启动时明确失败
+    event_bus_backend: Literal["memory"] = "memory"
+
+    # Kafka（预留，尚未接入主流程）
+    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_group_id: str = "aiops-agents"
+    kafka_topics_alerts: str = "aiops.alerts"
+    kafka_topics_events: str = "aiops.events"
+    kafka_topics_commands: str = "aiops.commands"
+    kafka_topics_audit: str = "aiops.audit"
+
+    # Neo4j
+    neo4j_uri: str = "bolt://localhost:7687"
+    neo4j_user: str = "neo4j"
+    neo4j_password: str = "aiops_password"
+
+    # LLM
+    openai_api_key: Optional[str] = None
+    openai_model: str = "gpt-4o-mini"
+    openai_base_url: Optional[str] = None
+
+    # Prometheus
+    prometheus_url: str = "http://localhost:9090"
+
+    # 异常检测配置
+    anomaly_min_votes: int = Field(default=2, ge=1, le=3)
+    anomaly_sigma_threshold: float = Field(default=3.0, gt=0)
+    anomaly_ewma_alpha: float = Field(default=0.3, gt=0, le=1)
+    anomaly_ewma_threshold: float = Field(default=3.0, gt=0)
+
+    # 工作流配置
+    workflow_default_max_retries: int = Field(default=3, ge=0, le=10)
+    rca_min_confidence: float = Field(default=0.3, ge=0, le=1)
+
+    # Agent 配置
+    monitor_check_interval: int = Field(default=30, gt=0)
+    rca_max_depth: int = Field(default=5, gt=0)
+    heal_dry_run: bool = True
+    heal_max_retries: int = Field(default=3, ge=0, le=10)
+    change_auto_approve_threshold: float = Field(default=0.3, ge=0, le=1)
+
+    # 安全护栏
+    circuit_breaker_threshold: int = Field(default=5, gt=0)
+    circuit_breaker_timeout: int = Field(default=60, gt=0)
+    rate_limit_per_minute: int = Field(default=30, gt=0)
+    blast_radius_max_percent: float = Field(default=0.2, ge=0, le=1)
+
+    model_config = {
+        "env_prefix": "AIOPS_",
+        "env_file": Path(__file__).resolve().parents[1] / ".env",
+        "extra": "ignore",
+    }
+
+
+settings = Settings()
