@@ -11,8 +11,8 @@ class Settings(BaseSettings):
     app_name: str = "Multi-Agent AIOps"
     debug: bool = False
 
-    # 持久化：P0-02 接入 PostgreSQL 后使用；为空时继续使用内存状态
-    database_url: Optional[str] = None
+    # 持久化：默认使用 python/data/aiops.db；生产可切换 PostgreSQL
+    database_url: str = "sqlite:///./data/aiops.db"
 
     # 事件总线：当前仅实现内存后端，未实现的分支应在启动时明确失败
     event_bus_backend: Literal["memory"] = "memory"

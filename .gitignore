@@ -39,6 +39,10 @@ Thumbs.db
 # Logs and local data
 *.log
 data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
 
 # WorkBuddy local workspace records
 .workbuddy/

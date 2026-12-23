@@ -4,6 +4,10 @@ uvicorn==0.34.2
 pydantic==2.11.1
 pydantic-settings>=2.8,<3
 
+# Persistence
+sqlalchemy>=2.0,<3
+psycopg[binary]>=3.2,<4
+
 # Agent Framework
 langgraph==0.3.34
 langchain==0.3.25

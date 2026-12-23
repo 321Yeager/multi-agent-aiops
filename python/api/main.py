@@ -15,16 +15,27 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from config.settings import settings
+from core.database import (
+    create_database_engine,
+    create_session_factory,
+    dispose_database,
+    init_database,
+)
 from core.event_bus import InMemoryEventBus
 from core.orchestrator import Orchestrator
 from core.knowledge_graph import create_demo_knowledge_graph, InMemoryKnowledgeGraph
-from models.events import IncidentState, Severity
+from models.events import IncidentState
+from repositories.incident_repository import (
+    IncidentConflictError,
+    IncidentNotFoundError,
+    IncidentRepository,
+)
 from models.time_series import EnsembleDetector, generate_demo_metrics
 
 logging.basicConfig(
@@ -36,21 +47,29 @@ logger = logging.getLogger(__name__)
 event_bus = InMemoryEventBus()
 orchestrator: Optional[Orchestrator] = None
 knowledge_graph: Optional[InMemoryKnowledgeGraph] = None
-incident_history: list[dict[str, Any]] = []
+database_engine = None
+incident_repository: Optional[IncidentRepository] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global orchestrator, knowledge_graph
+    global orchestrator, knowledge_graph, database_engine, incident_repository
+
+    database_engine = create_database_engine(settings.database_url)
+    init_database(database_engine)
+    incident_repository = IncidentRepository(create_session_factory(database_engine))
 
     await event_bus.start()
     orchestrator = Orchestrator(event_bus, config=settings)
     knowledge_graph = create_demo_knowledge_graph()
 
-    logger.info("AIOps Multi-Agent System started")
+    logger.info("AIOps Multi-Agent System started，数据库=%s", database_engine.url.render_as_string(hide_password=True))
     yield
 
     await event_bus.stop()
+    dispose_database(database_engine)
+    database_engine = None
+    incident_repository = None
     logger.info("AIOps Multi-Agent System stopped")
 
 
@@ -121,6 +140,7 @@ async def root():
         "version": "1.0.0",
         "agents": ["monitor", "rca", "heal", "change"],
         "status": "running",
+        "storage": "database",
     }
 
 
@@ -132,7 +152,10 @@ async def root():
     response_description="故障处理结果与各节点执行状态",
 )
 async def trigger_incident(request: TriggerRequest | None = None):
-    """触发一次完整的故障处理工作流"""
+    """触发一次完整的故障处理工作流，并持久化结果。"""
+    if not orchestrator or not incident_repository:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
     metadata = {}
     if request and request.metric_name:
         metadata["metric_data"] = {
@@ -142,7 +165,10 @@ async def trigger_incident(request: TriggerRequest | None = None):
             "labels": request.labels or {},
         }
 
+    event_offset = len(event_bus.get_event_log())
     state = await orchestrator.run(metadata=metadata)
+    workflow = orchestrator.get_workflow_status()
+    new_events = event_bus.get_event_log()[event_offset:]
 
     result = {
         "incident_id": state.incident_id,
@@ -151,10 +177,17 @@ async def trigger_incident(request: TriggerRequest | None = None):
         "rca": _serialize_rca(state),
         "heal": _serialize_heal(state),
         "change": _serialize_change(state),
-        "workflow": orchestrator.get_workflow_status(),
+        "workflow": workflow,
+        "created_at": state.created_at.isoformat(),
+        "updated_at": state.updated_at.isoformat(),
     }
 
-    incident_history.append(result)
+    try:
+        await asyncio.to_thread(
+            incident_repository.save, state, result, workflow, new_events
+        )
+    except IncidentConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result
 
 
@@ -162,12 +195,21 @@ async def trigger_incident(request: TriggerRequest | None = None):
     "/api/v1/incidents",
     tags=["故障处理"],
     summary="查询故障处理历史",
-    description="返回本次服务运行期间已处理的故障，最多显示最近 50 条。",
+    description="从数据库读取已处理的故障，按创建时间倒序返回；服务重启后记录仍然保留。",
     response_description="故障总数与最近的故障记录",
 )
-async def list_incidents():
-    """查看事件处理历史"""
-    return {"total": len(incident_history), "incidents": incident_history[-50:]}
+async def list_incidents(
+    limit: int = Query(50, ge=1, le=100, description="每页记录数，默认 50，最大 100"),
+    offset: int = Query(0, ge=0, description="分页偏移量，默认 0"),
+):
+    """查看事件处理历史。"""
+    if not incident_repository:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+    incidents, total = await asyncio.gather(
+        asyncio.to_thread(incident_repository.list_results, limit, offset),
+        asyncio.to_thread(incident_repository.count),
+    )
+    return {"total": total, "incidents": incidents}
 
 
 @app.get(
@@ -179,11 +221,30 @@ async def list_incidents():
     response_description="指定故障的完整处理结果",
 )
 async def get_incident(incident_id: str):
-    """查看单个事件详情"""
-    for inc in incident_history:
-        if inc["incident_id"] == incident_id:
-            return inc
-    raise HTTPException(status_code=404, detail="Incident not found")
+    """从数据库查看单个事件详情。"""
+    if not incident_repository:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+    try:
+        return await asyncio.to_thread(incident_repository.get_result, incident_id)
+    except IncidentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Incident not found") from exc
+
+
+@app.get(
+    "/api/v1/incidents/{incident_id}/timeline",
+    tags=["故障处理"],
+    summary="查询故障事件时间线",
+    description="按时间顺序返回告警、根因、修复、审批和工作流完成事件。",
+    responses={404: {"description": "未找到该故障编号"}},
+)
+async def get_incident_timeline(incident_id: str):
+    if not incident_repository:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+    try:
+        events = await asyncio.to_thread(incident_repository.list_timeline, incident_id)
+    except IncidentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Incident not found") from exc
+    return {"incident_id": incident_id, "total": len(events), "events": events}
 
 
 @app.get(
@@ -322,7 +383,17 @@ async def get_agent_status():
     response_description="服务健康状态",
 )
 async def health_check():
-    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+    database_healthy = False
+    if incident_repository:
+        try:
+            database_healthy = await asyncio.to_thread(incident_repository.health_check)
+        except Exception:
+            logger.exception("数据库健康检查失败")
+    return {
+        "status": "healthy" if database_healthy else "degraded",
+        "database": "up" if database_healthy else "down",
+        "timestamp": datetime.utcnow().isoformat(),
+    }
 
 
 def _serialize_alert(state: IncidentState) -> Optional[dict]:

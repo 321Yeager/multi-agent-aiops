@@ -43,8 +43,10 @@ class BaseAgent(ABC):
         try:
             state.current_agent = self.agent_type
             state.updated_at = datetime.utcnow()
+            self._correlate_events(state)
 
             state = await self.process(state)
+            self._correlate_events(state)
 
             self._metrics["processed_count"] += 1
             elapsed = (datetime.utcnow() - start_time).total_seconds() * 1000
@@ -57,6 +59,18 @@ class BaseAgent(ABC):
             logger.error(f"[{self.name}] Failed: {e}", exc_info=True)
 
         return state
+
+    @staticmethod
+    def _correlate_events(state: IncidentState) -> None:
+        """让同一次故障中的所有事件共享同一个 correlation_id。"""
+        for event in (
+            state.alert_event,
+            state.rca_event,
+            state.heal_event,
+            state.change_event,
+        ):
+            if event is not None:
+                event.correlation_id = state.incident_id
 
     @abstractmethod
     async def process(self, state: IncidentState) -> IncidentState:

@@ -1098,9 +1098,12 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ### P0-02：建立 Incident 持久化
 
-- 文件：新增 `python/repositories/incident_repository.py`、`python/migrations/`
-- 内容：Incident、Alert、事件时间线表与仓储接口
-- 验收：重启后历史存在，支持按 ID 查询
+- 状态：已完成基础实现（2026-12-23）
+- 文件：新增 `python/core/database.py`、`python/models/db_models.py`、`python/repositories/incident_repository.py`
+- 内容：Incident、Alert、事件时间线表与仓储接口；默认 SQLite，可通过 `AIOPS_DATABASE_URL` 切换 PostgreSQL
+- 接口：历史列表支持分页，新增 `GET /api/v1/incidents/{id}/timeline`
+- 验收：完整状态可重建，服务重启后历史存在，支持按 ID 查询；17 项自动化测试通过
+- 后续：表演进时引入 Alembic 迁移；检查点恢复在 P0-03 实现
 
 ### P0-03：编排器按 Incident 隔离
 
