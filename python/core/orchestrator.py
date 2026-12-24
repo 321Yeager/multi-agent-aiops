@@ -82,9 +82,25 @@ class Orchestrator:
     def __init__(self, event_bus: EventBus, config: Optional[Settings] = None):
         self.event_bus = event_bus
         self.config = config or settings
+        # _nodes 只作为不可变模板；每次运行独立创建节点，避免并发共享状态。
         self._nodes: list[WorkflowNode] = []
+        self._runtimes: dict[str, list[WorkflowNode]] = {}
+        self._active_incidents: set[str] = set()
         self._checkpoints: dict[str, IncidentState] = {}
+        self._latest_incident_id: Optional[str] = None
         self._build_default_workflow()
+
+    def _create_runtime(self) -> list[WorkflowNode]:
+        """复制节点配置，但为本次运行重置状态与重试计数。"""
+        return [
+            WorkflowNode(
+                name=node.name,
+                agent=node.agent,
+                condition=node.condition,
+                max_retries=node.max_retries,
+            )
+            for node in self._nodes
+        ]
 
     def _build_default_workflow(self) -> None:
         """构建默认工作流：Monitor → RCA → Heal → Change"""
@@ -148,64 +164,84 @@ class Orchestrator:
         if metadata:
             state.metadata = metadata
 
+        if state.incident_id in self._active_incidents:
+            raise ValueError(f"故障正在运行，不能重复触发：{state.incident_id}")
+
+        runtime = self._create_runtime()
+        self._runtimes[state.incident_id] = runtime
+        self._active_incidents.add(state.incident_id)
+        self._latest_incident_id = state.incident_id
+        self._save_checkpoint(state)
         logger.info(f"[Orchestrator] Starting workflow for incident {state.incident_id}")
 
-        for node in self._nodes:
-            if not node.should_execute(state):
-                node.status = NodeStatus.SKIPPED
-                logger.info(f"[Orchestrator] Skipping node: {node.name}")
-                continue
+        try:
+            for node in runtime:
+                if not node.should_execute(state):
+                    node.status = NodeStatus.SKIPPED
+                    logger.info(f"[Orchestrator] Skipping node: {node.name}")
+                    continue
 
-            node.status = NodeStatus.RUNNING
-            success = False
+                node.status = NodeStatus.RUNNING
+                success = False
 
-            while node.retry_count <= node.max_retries:
-                try:
-                    state = await node.agent.handle(state)
+                while node.retry_count <= node.max_retries:
+                    try:
+                        state = await node.agent.handle(state)
 
-                    if state.error_message and node.retry_count < node.max_retries:
-                        node.retry_count += 1
-                        logger.warning(
-                            f"[Orchestrator] Retrying {node.name} "
-                            f"({node.retry_count}/{node.max_retries})"
-                        )
-                        state.error_message = None
-                        continue
+                        if state.error_message and node.retry_count < node.max_retries:
+                            node.retry_count += 1
+                            logger.warning(
+                                f"[Orchestrator] Retrying {node.name} "
+                                f"({node.retry_count}/{node.max_retries})"
+                            )
+                            state.error_message = None
+                            continue
 
-                    node.status = NodeStatus.COMPLETED
-                    success = True
-                    break
-
-                except Exception as e:
-                    node.retry_count += 1
-                    logger.error(
-                        f"[Orchestrator] Node {node.name} failed: {e} "
-                        f"(retry {node.retry_count}/{node.max_retries})"
-                    )
-                    if node.retry_count > node.max_retries:
+                        node.status = NodeStatus.COMPLETED
+                        success = True
                         break
 
-            if not success:
-                node.status = NodeStatus.FAILED
-                logger.error(f"[Orchestrator] Node {node.name} failed after {node.max_retries} retries")
+                    except Exception as e:
+                        node.retry_count += 1
+                        logger.error(
+                            f"[Orchestrator] Node {node.name} failed: {e} "
+                            f"(retry {node.retry_count}/{node.max_retries})"
+                        )
+                        if node.retry_count > node.max_retries:
+                            break
 
+                if not success:
+                    node.status = NodeStatus.FAILED
+                    logger.error(f"[Orchestrator] Node {node.name} failed after {node.max_retries} retries")
+
+                self._save_checkpoint(state)
+
+            state.updated_at = datetime.utcnow()
             self._save_checkpoint(state)
-
-        state.updated_at = datetime.utcnow()
-        logger.info(
-            f"[Orchestrator] Workflow completed: incident={state.incident_id} "
-            f"status={state.status}"
-        )
-
-        return state
+            logger.info(
+                f"[Orchestrator] Workflow completed: incident={state.incident_id} "
+                f"status={state.status}"
+            )
+            return state
+        finally:
+            # 请求取消或未预期异常也不能让 Incident 永久占用运行名额。
+            self._active_incidents.discard(state.incident_id)
 
     def _save_checkpoint(self, state: IncidentState) -> None:
         self._checkpoints[state.incident_id] = state.model_copy(deep=True)
 
     def get_checkpoint(self, incident_id: str) -> Optional[IncidentState]:
-        return self._checkpoints.get(incident_id)
+        checkpoint = self._checkpoints.get(incident_id)
+        return checkpoint.model_copy(deep=True) if checkpoint else None
 
-    def get_workflow_status(self) -> list[dict[str, Any]]:
+    def get_workflow_status(
+        self, incident_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """查询指定故障的节点状态；省略 ID 时兼容性返回最近一次运行。"""
+        lookup_id = incident_id or self._latest_incident_id
+        if incident_id and incident_id not in self._runtimes:
+            return []
+        runtime = self._runtimes.get(lookup_id, self._nodes)
         return [
             {
                 "name": node.name,
@@ -214,7 +250,7 @@ class Orchestrator:
                 "retry_count": node.retry_count,
                 "metrics": node.agent.get_metrics(),
             }
-            for node in self._nodes
+            for node in runtime
         ]
 
 

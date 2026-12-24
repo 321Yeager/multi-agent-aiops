@@ -165,10 +165,13 @@ async def trigger_incident(request: TriggerRequest | None = None):
             "labels": request.labels or {},
         }
 
-    event_offset = len(event_bus.get_event_log())
     state = await orchestrator.run(metadata=metadata)
-    workflow = orchestrator.get_workflow_status()
-    new_events = event_bus.get_event_log()[event_offset:]
+    workflow = orchestrator.get_workflow_status(state.incident_id)
+    # 并发请求共享事件总线，必须按 correlation_id 过滤，不能使用列表切片。
+    new_events = [
+        item for item in event_bus.get_event_log()
+        if item.get("event", {}).get("correlation_id") == state.incident_id
+    ]
 
     result = {
         "incident_id": state.incident_id,
@@ -364,13 +367,16 @@ async def anomaly_detection_demo():
     "/api/v1/agents/status",
     tags=["Agent 状态"],
     summary="查询 Agent 工作流状态",
-    description="返回各工作流节点的执行状态和事件总线中的事件数量。",
+    description="返回指定故障的工作流节点状态；不传故障编号时返回最近一次运行状态。",
     response_description="工作流节点与事件统计",
 )
-async def get_agent_status():
-    """查看所有 Agent 状态"""
+async def get_agent_status(
+    incident_id: Optional[str] = Query(None, description="故障编号；用于并发场景下精确查询"),
+):
+    """按 Incident 查看 Agent 状态。"""
     return {
-        "workflow_nodes": orchestrator.get_workflow_status() if orchestrator else [],
+        "incident_id": incident_id,
+        "workflow_nodes": orchestrator.get_workflow_status(incident_id) if orchestrator else [],
         "event_log_size": len(event_bus.get_event_log()) if hasattr(event_bus, "get_event_log") else 0,
     }
 

@@ -1103,13 +1103,16 @@ docker compose -f deploy/docker-compose.yml up -d
 - 内容：Incident、Alert、事件时间线表与仓储接口；默认 SQLite，可通过 `AIOPS_DATABASE_URL` 切换 PostgreSQL
 - 接口：历史列表支持分页，新增 `GET /api/v1/incidents/{id}/timeline`
 - 验收：完整状态可重建，服务重启后历史存在，支持按 ID 查询；17 项自动化测试通过
-- 后续：表演进时引入 Alembic 迁移；检查点恢复在 P0-03 实现
+- 后续：表演进时引入 Alembic 迁移；跨进程检查点恢复在 P0-04 实现
 
 ### P0-03：编排器按 Incident 隔离
 
-- 文件：`python/core/orchestrator.py`
-- 内容：节点状态、重试计数、检查点绑定到具体 Incident
-- 验收：并发运行两个故障互不影响
+- 状态：已完成基础实现（2026-12-24）
+- 文件：`python/core/orchestrator.py`、`python/api/main.py`
+- 内容：每次运行独立创建节点状态与重试计数；运行状态和检查点按 Incident 存储；同一 Incident 运行中拒绝重复触发；取消或异常时释放运行名额
+- 接口：触发结果和 Agent 状态按 `incident_id` 查询；事件时间线按 `correlation_id` 过滤，避免并发请求串用事件
+- 验收：并发运行两个故障互不影响；25 项自动化测试通过
+- 边界：检查点目前仍在本进程内，不包含 Worker 崩溃后的跨进程恢复；后者由 P0-04 实现
 
 ### P0-04：Worker 与任务租约
 

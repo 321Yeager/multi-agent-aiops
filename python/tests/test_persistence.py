@@ -1,8 +1,8 @@
 """P0-02 Incident 持久化与跨重启回归测试。"""
 
-import asyncio
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -146,6 +146,37 @@ class IncidentApiPersistenceTests(unittest.TestCase):
                     self.assertEqual(
                         client.get("/api/v1/incidents/not-found").status_code, 404
                     )
+
+    def test_concurrent_triggers_keep_results_and_events_separate(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_url = f"sqlite:///{(Path(temp_dir) / 'concurrent.db').as_posix()}"
+            config = Settings(_env_file=None, database_url=db_url)
+            with patch.object(api_main, "settings", config):
+                with TestClient(api_main.app) as client:
+                    # 使用独立线程并发发送请求，避免把同步客户端误当成异步并发。
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        responses = list(pool.map(
+                            lambda _: client.post("/api/v1/incidents/trigger"), range(2)
+                        ))
+
+                    self.assertTrue(all(item.status_code == 200 for item in responses))
+                    incident_ids = {item.json()["incident_id"] for item in responses}
+                    self.assertEqual(len(incident_ids), 2)
+                    for item in responses:
+                        result = item.json()
+                        self.assertEqual(result["status"], "resolved")
+                        self.assertTrue(all(
+                            node["status"] == "completed" for node in result["workflow"]
+                        ))
+                        timeline = client.get(
+                            f"/api/v1/incidents/{result['incident_id']}/timeline"
+                        ).json()
+                        self.assertEqual(timeline["total"], 5)
+                        self.assertTrue(all(
+                            event["correlation_id"] == result["incident_id"]
+                            for event in timeline["events"]
+                        ))
+                    self.assertEqual(client.get("/api/v1/incidents").json()["total"], 2)
 
 
 if __name__ == "__main__":
