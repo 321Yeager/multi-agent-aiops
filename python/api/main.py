@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -36,6 +36,8 @@ from repositories.incident_repository import (
     IncidentNotFoundError,
     IncidentRepository,
 )
+from repositories.workflow_repository import WorkflowConflictError, WorkflowRepository
+from workers.workflow_worker import WorkflowWorker
 from models.time_series import EnsembleDetector, generate_demo_metrics
 
 logging.basicConfig(
@@ -49,27 +51,40 @@ orchestrator: Optional[Orchestrator] = None
 knowledge_graph: Optional[InMemoryKnowledgeGraph] = None
 database_engine = None
 incident_repository: Optional[IncidentRepository] = None
+workflow_repository: Optional[WorkflowRepository] = None
+workflow_worker: Optional[WorkflowWorker] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global orchestrator, knowledge_graph, database_engine, incident_repository
+    global workflow_repository, workflow_worker
 
     database_engine = create_database_engine(settings.database_url)
     init_database(database_engine)
-    incident_repository = IncidentRepository(create_session_factory(database_engine))
+    session_factory = create_session_factory(database_engine)
+    incident_repository = IncidentRepository(session_factory)
+    workflow_repository = WorkflowRepository(session_factory, settings.worker_lease_seconds)
 
     await event_bus.start()
     orchestrator = Orchestrator(event_bus, config=settings)
     knowledge_graph = create_demo_knowledge_graph()
+    workflow_worker = WorkflowWorker(
+        workflow_repository, incident_repository, event_bus, config=settings
+    )
+    if settings.worker_enabled:
+        await workflow_worker.start()
 
     logger.info("AIOps Multi-Agent System started，数据库=%s", database_engine.url.render_as_string(hide_password=True))
     yield
 
+    await workflow_worker.stop()
     await event_bus.stop()
     dispose_database(database_engine)
     database_engine = None
     incident_repository = None
+    workflow_repository = None
+    workflow_worker = None
     logger.info("AIOps Multi-Agent System stopped")
 
 
@@ -122,6 +137,10 @@ class TriggerRequest(BaseModel):
     labels: Optional[dict[str, str]] = Field(
         None, title="附加标签", description="可用于标识环境、实例等信息的键值对"
     )
+
+
+class AsyncTriggerRequest(TriggerRequest):
+    max_attempts: int = Field(3, ge=1, le=10, title="最大执行次数", description="包含首次执行；耗尽后任务标记为 failed")
 
 
 class MetricDataRequest(BaseModel):
@@ -192,6 +211,52 @@ async def trigger_incident(request: TriggerRequest | None = None):
     except IncidentConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result
+
+
+@app.post(
+    "/api/v1/workflow-tasks",
+    tags=["故障处理"],
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="提交异步故障处理任务",
+    description="任务与检查点持久化后立即返回；由后台 Worker 抢占执行，崩溃后可在租约过期时重领。",
+)
+async def submit_workflow_task(request: AsyncTriggerRequest | None = None):
+    if not workflow_repository:
+        raise HTTPException(status_code=503, detail="Worker storage not initialized")
+    metadata = {}
+    if request and request.metric_name:
+        metadata["metric_data"] = {
+            "metric_name": request.metric_name,
+            "value": request.metric_value,
+            "service": request.target_service or "unknown",
+            "labels": request.labels or {},
+        }
+    state = IncidentState(metadata=metadata)
+    try:
+        task = await asyncio.to_thread(
+            workflow_repository.enqueue,
+            state,
+            request.max_attempts if request else 3,
+        )
+    except WorkflowConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return task
+
+
+@app.get(
+    "/api/v1/workflow-tasks/{task_id}",
+    tags=["故障处理"],
+    summary="查询异步任务状态",
+    description="查询 pending、running、completed 或 failed 状态，以及尝试次数和最终结果。",
+    responses={404: {"description": "任务不存在"}},
+)
+async def get_workflow_task(task_id: str):
+    if not workflow_repository:
+        raise HTTPException(status_code=503, detail="Worker storage not initialized")
+    task = await asyncio.to_thread(workflow_repository.get, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Workflow task not found")
+    return task
 
 
 @app.get(

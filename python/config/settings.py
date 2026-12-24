@@ -48,6 +48,12 @@ class Settings(BaseSettings):
     workflow_default_max_retries: int = Field(default=3, ge=0, le=10)
     rca_min_confidence: float = Field(default=0.3, ge=0, le=1)
 
+    # Worker：租约必须大于心跳间隔；任务崩溃后等待租约过期再重领
+    worker_enabled: bool = True
+    worker_poll_interval: float = Field(default=1.0, gt=0, le=60)
+    worker_lease_seconds: int = Field(default=30, ge=3, le=300)
+    worker_max_attempts: int = Field(default=3, ge=1, le=10)
+
     # Agent 配置
     monitor_check_interval: int = Field(default=30, gt=0)
     rca_max_depth: int = Field(default=5, gt=0)

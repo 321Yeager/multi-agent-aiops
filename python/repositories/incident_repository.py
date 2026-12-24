@@ -4,6 +4,7 @@
 """
 
 import logging
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -48,13 +49,17 @@ class IncidentRepository:
         result: dict[str, Any],
         workflow: list[dict[str, Any]],
         events: list[dict[str, Any]],
+        session: Optional[Session] = None,
     ) -> None:
-        """在同一事务内保存故障、告警和事件时间线。"""
+        """保存故障主档；传入 session 时参与调用方事务，由调用方提交。"""
+        owns_session = session is None
+        context = self._session_factory() if owns_session else nullcontext(session)
         state_payload = state.model_dump(mode="json")
         alert = state.alert_event
         target_service = alert.target_service if alert else "unknown"
 
-        with self._session_factory() as session:
+        with context as active_session:
+            session = active_session
             record = IncidentRecord(
                 incident_id=state.incident_id,
                 status=state.status,
@@ -72,7 +77,8 @@ class IncidentRepository:
                 # 先 flush 主记录，满足外键约束。
                 session.flush()
             except IntegrityError as exc:
-                session.rollback()
+                if owns_session:
+                    session.rollback()
                 raise IncidentConflictError(f"故障已存在：{state.incident_id}") from exc
 
             if alert:
@@ -122,7 +128,8 @@ class IncidentRepository:
                     "workflow": workflow,
                 },
             ))
-            session.commit()
+            if owns_session:
+                session.commit()
             logger.info("故障已持久化：%s，事件数=%d", state.incident_id, len(events) + 1)
 
     def get_result(self, incident_id: str) -> dict[str, Any]:

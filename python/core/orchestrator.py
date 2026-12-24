@@ -158,11 +158,17 @@ class Orchestrator:
         self,
         initial_state: Optional[IncidentState] = None,
         metadata: Optional[dict] = None,
+        checkpoint: Optional[IncidentState] = None,
+        workflow: Optional[list[dict[str, Any]]] = None,
+        on_checkpoint: Optional[Callable[[IncidentState, list[dict[str, Any]]], None]] = None,
     ) -> IncidentState:
-        """执行完整的事件处理工作流"""
-        state = initial_state or IncidentState()
+        """执行工作流；提供检查点时跳过已完成节点，实现节点级恢复。"""
+        state = checkpoint or initial_state or IncidentState()
+        if checkpoint and initial_state and checkpoint.incident_id != initial_state.incident_id:
+            raise ValueError("检查点与任务初始状态不属于同一 Incident")
         if metadata:
             state.metadata = metadata
+        state.error_message = None
 
         if state.incident_id in self._active_incidents:
             raise ValueError(f"故障正在运行，不能重复触发：{state.incident_id}")
@@ -171,13 +177,26 @@ class Orchestrator:
         self._runtimes[state.incident_id] = runtime
         self._active_incidents.add(state.incident_id)
         self._latest_incident_id = state.incident_id
-        self._save_checkpoint(state)
+        previous_nodes = {item.get("name"): item for item in (workflow or [])}
+        for node in runtime:
+            previous = previous_nodes.get(node.name, {})
+            if previous.get("status") == NodeStatus.COMPLETED.value:
+                node.status = NodeStatus.COMPLETED
+                node.retry_count = int(previous.get("retry_count", 0))
+            else:
+                # 崩溃时正在执行的节点恢复后重新执行，重试计数从零开始。
+                node.retry_count = 0
+        self._save_checkpoint(state, on_checkpoint)
         logger.info(f"[Orchestrator] Starting workflow for incident {state.incident_id}")
 
         try:
             for node in runtime:
+                if node.status == NodeStatus.COMPLETED:
+                    logger.info(f"[Orchestrator] Resuming after completed node: {node.name}")
+                    continue
                 if not node.should_execute(state):
                     node.status = NodeStatus.SKIPPED
+                    self._save_checkpoint(state, on_checkpoint)
                     logger.info(f"[Orchestrator] Skipping node: {node.name}")
                     continue
 
@@ -214,10 +233,10 @@ class Orchestrator:
                     node.status = NodeStatus.FAILED
                     logger.error(f"[Orchestrator] Node {node.name} failed after {node.max_retries} retries")
 
-                self._save_checkpoint(state)
+                self._save_checkpoint(state, on_checkpoint)
 
             state.updated_at = datetime.utcnow()
-            self._save_checkpoint(state)
+            self._save_checkpoint(state, on_checkpoint)
             logger.info(
                 f"[Orchestrator] Workflow completed: incident={state.incident_id} "
                 f"status={state.status}"
@@ -227,8 +246,14 @@ class Orchestrator:
             # 请求取消或未预期异常也不能让 Incident 永久占用运行名额。
             self._active_incidents.discard(state.incident_id)
 
-    def _save_checkpoint(self, state: IncidentState) -> None:
+    def _save_checkpoint(
+        self,
+        state: IncidentState,
+        on_checkpoint: Optional[Callable[[IncidentState, list[dict[str, Any]]], None]] = None,
+    ) -> None:
         self._checkpoints[state.incident_id] = state.model_copy(deep=True)
+        if on_checkpoint:
+            on_checkpoint(state, self.get_workflow_status(state.incident_id))
 
     def get_checkpoint(self, incident_id: str) -> Optional[IncidentState]:
         checkpoint = self._checkpoints.get(incident_id)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -40,6 +40,39 @@ class IncidentRecord(Base):
         cascade="all, delete-orphan",
         order_by="IncidentEventRecord.occurred_at",
     )
+
+
+class WorkflowTaskRecord(Base):
+    """持久化工作流任务与租约。
+
+    task_id 即 incident_id，便于通过同一标识追踪任务和故障。checkpoint_json
+    保存最近一次节点级检查点；run_token 作为 fencing token，阻止失去租约的
+    旧 Worker 继续写入检查点或完成任务。
+    """
+
+    __tablename__ = "workflow_tasks"
+    __table_args__ = (
+        UniqueConstraint("incident_id", name="uq_workflow_tasks_incident_id"),
+        Index("ix_workflow_tasks_claim", "status", "lease_expires_at", "available_at"),
+    )
+
+    task_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    incident_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    run_token: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    initial_state_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    checkpoint_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    workflow_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    result_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class AlertRecord(Base):

@@ -1103,7 +1103,7 @@ docker compose -f deploy/docker-compose.yml up -d
 - 内容：Incident、Alert、事件时间线表与仓储接口；默认 SQLite，可通过 `AIOPS_DATABASE_URL` 切换 PostgreSQL
 - 接口：历史列表支持分页，新增 `GET /api/v1/incidents/{id}/timeline`
 - 验收：完整状态可重建，服务重启后历史存在，支持按 ID 查询；17 项自动化测试通过
-- 后续：表演进时引入 Alembic 迁移；跨进程检查点恢复在 P0-04 实现
+- 后续：表演进时引入 Alembic 迁移；跨进程检查点恢复已在 P0-04 实现
 
 ### P0-03：编排器按 Incident 隔离
 
@@ -1112,13 +1112,18 @@ docker compose -f deploy/docker-compose.yml up -d
 - 内容：每次运行独立创建节点状态与重试计数；运行状态和检查点按 Incident 存储；同一 Incident 运行中拒绝重复触发；取消或异常时释放运行名额
 - 接口：触发结果和 Agent 状态按 `incident_id` 查询；事件时间线按 `correlation_id` 过滤，避免并发请求串用事件
 - 验收：并发运行两个故障互不影响；25 项自动化测试通过
-- 边界：检查点目前仍在本进程内，不包含 Worker 崩溃后的跨进程恢复；后者由 P0-04 实现
+- 边界：P0-03 的编排器检查点在本进程内；跨进程持久化与恢复由 P0-04 实现
 
 ### P0-04：Worker 与任务租约
 
-- 文件：新增 `python/workers/workflow_worker.py`
-- 内容：任务抢占、租约、心跳、重试、恢复
-- 验收：Worker 崩溃后任务可重新执行
+- 状态：已完成基础实现（2026-12-24）
+- 文件：新增 `python/workers/workflow_worker.py`、`python/repositories/workflow_repository.py`
+- 内容：任务表持久化、条件更新原子抢占、租约心跳、fencing token、失败重试、租约过期重领、节点级检查点恢复
+- 接口：新增 `POST /api/v1/workflow-tasks`（202）和 `GET /api/v1/workflow-tasks/{task_id}`；原同步触发接口保留
+- 配置：`AIOPS_WORKER_ENABLED`、`AIOPS_WORKER_POLL_INTERVAL`、`AIOPS_WORKER_LEASE_SECONDS`、`AIOPS_WORKER_MAX_ATTEMPTS`
+- 事务：任务完成状态与 Incident 主档在同一事务提交；恢复时从领域状态重建时间线，不依赖原进程事件日志
+- 验收：Worker 取消后任务在租约过期时被重领，已完成节点不重复执行，心跳防止提前重领；37 项自动化测试通过
+- 边界：当前 Worker 在 Python API 进程内运行；生产多实例部署与优雅滚动升级留待后续阶段
 
 ### P0-05：Outbox 事件
 
