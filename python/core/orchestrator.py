@@ -27,6 +27,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Callable, Optional
 
+from adapters.prometheus.client import PrometheusClient
 from agents.base_agent import BaseAgent
 from agents.monitor_agent import MonitorAgent
 from agents.rca_agent import RCAAgent
@@ -79,9 +80,15 @@ class Orchestrator:
     - 状态 = IncidentState
     """
 
-    def __init__(self, event_bus: EventBus, config: Optional[Settings] = None):
+    def __init__(
+        self,
+        event_bus: EventBus,
+        config: Optional[Settings] = None,
+        prometheus_client: Optional[PrometheusClient] = None,
+    ):
         self.event_bus = event_bus
         self.config = config or settings
+        self.prometheus_client = prometheus_client
         # _nodes 只作为不可变模板；每次运行独立创建节点，避免并发共享状态。
         self._nodes: list[WorkflowNode] = []
         self._runtimes: dict[str, list[WorkflowNode]] = {}
@@ -110,6 +117,8 @@ class Orchestrator:
             sigma_threshold=self.config.anomaly_sigma_threshold,
             ewma_alpha=self.config.anomaly_ewma_alpha,
             ewma_threshold=self.config.anomaly_ewma_threshold,
+            prometheus_client=self.prometheus_client,
+            prometheus_query_template=self.config.prometheus_query_template,
         )
         rca = RCAAgent(self.event_bus)
         heal = HealAgent(

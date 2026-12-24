@@ -20,6 +20,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from adapters.prometheus.client import PrometheusClient
+from adapters.prometheus.query import build_query
 from agents.base_agent import BaseAgent
 from core.event_bus import EventBus
 from models.events import (
@@ -127,6 +129,11 @@ class MonitorAgent(BaseAgent):
         sigma_threshold: float = 3.0,
         ewma_alpha: float = 0.3,
         ewma_threshold: float = 3.0,
+        prometheus_client: Optional[PrometheusClient] = None,
+        prometheus_query_template: str = (
+            '{metric_name="' + '{metric_name}' + '"'
+            + '{service_selector}' + '{namespace_selector}' + '}'
+        ),
     ):
         super().__init__(AgentType.MONITOR, event_bus, "MonitorAgent")
         if not 1 <= min_votes <= 3:
@@ -138,28 +145,118 @@ class MonitorAgent(BaseAgent):
         self._ewma_alpha = ewma_alpha
         self._ewma_threshold = ewma_threshold
         self._history: dict[str, list[float]] = defaultdict(list)
+        self._history_timestamps: dict[str, set[float]] = defaultdict(set)
         self._history_max_len = 1000
+        self.prometheus_client = prometheus_client
+        self._prometheus_query_template = prometheus_query_template
 
     async def process(self, state: IncidentState) -> IncidentState:
-        """处理入站指标数据，检测异常并生成告警"""
+        """处理手动指标或 Prometheus 范围查询，检测异常并生成告警。"""
+        query_spec = state.metadata.get("prometheus_query")
+        if query_spec is not None:
+            return await self._process_prometheus(state, query_spec)
+
         metric_data = state.metadata.get("metric_data")
         if not metric_data:
+            if self.prometheus_client is not None:
+                raise ValueError("启用 Prometheus 后必须提供查询参数，不能使用演示告警")
             state = await self._generate_demo_alert(state)
             return state
 
         metric_name = metric_data.get("metric_name", "unknown")
-        current_value = metric_data.get("value", 0.0)
         target_service = metric_data.get("service", "unknown")
         labels = metric_data.get("labels", {})
+        current_value = float(metric_data.get("value", 0.0))
+        key = self._history_key(metric_name, target_service, labels)
+        self._observe(key, [(None, current_value)])
+        history = self._history[key]
+        return self._evaluate(
+            state, metric_name, target_service, labels, current_value, history
+        )
 
-        self._history[metric_name].append(current_value)
-        if len(self._history[metric_name]) > self._history_max_len:
-            self._history[metric_name] = self._history[metric_name][-self._history_max_len:]
+    async def _process_prometheus(
+        self, state: IncidentState, query_spec: dict[str, Any]
+    ) -> IncidentState:
+        if self.prometheus_client is None:
+            raise RuntimeError("Prometheus client is not configured")
+        metric_name = query_spec["metric_name"]
+        service = query_spec.get("service") or "unknown"
+        namespace = query_spec.get("namespace")
+        promql = query_spec.get("query") or build_query(
+            metric_name,
+            service if service != "unknown" else None,
+            namespace,
+            self._prometheus_query_template,
+        )
+        end = query_spec["end"]
+        start = query_spec["start"]
+        step = query_spec["step"]
+        result = await self.prometheus_client.query_range(promql, start, end, step)
+        state.metadata["metric_query"] = {
+            "promql": promql,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "step": step,
+            "series_count": len(result.series),
+            "skipped_samples": result.skipped_samples,
+        }
+        if not result.series:
+            return state
 
-        history = self._history[metric_name]
+        # The selector normally identifies one workload. If it returns several
+        # pod series, evaluate the series with the newest observation only.
+        selected = max(
+            result.series,
+            key=lambda item: (
+                max((sample.timestamp.timestamp() for sample in item.samples if sample.timestamp), default=0),
+                sorted(item.labels.items()),
+            ),
+        )
+        latest = selected.samples[-1]
+        labels = dict(selected.labels)
+        resolved_service = labels.get("service", service)
+        key = self._history_key(metric_name, resolved_service, labels)
+        self._observe(key, [(sample.timestamp, sample.value) for sample in selected.samples])
+        state.metadata["metric_source"] = "prometheus"
+        return self._evaluate(
+            state,
+            metric_name,
+            resolved_service,
+            labels,
+            latest.value,
+            self._history[key],
+        )
 
+    @staticmethod
+    def _history_key(metric_name: str, service: str, labels: dict) -> str:
+        # Metric name alone is insufficient: two services must never share a baseline.
+        identity = sorted((str(key), str(value)) for key, value in labels.items() if key != "__name__")
+        return f"{metric_name}|{service}|{identity}"
+
+    def _observe(self, key: str, observations: list[tuple[Optional[datetime], float]]) -> None:
+        for timestamp, value in observations:
+            if timestamp is not None:
+                epoch = timestamp.timestamp()
+                if epoch in self._history_timestamps[key]:
+                    continue
+                self._history_timestamps[key].add(epoch)
+            self._history[key].append(value)
+        self._history[key] = self._history[key][-self._history_max_len:]
+        # Bound timestamp bookkeeping as well as values.
+        if len(self._history_timestamps[key]) > self._history_max_len:
+            newest = sorted(self._history_timestamps[key])[-self._history_max_len:]
+            self._history_timestamps[key] = set(newest)
+
+    def _evaluate(
+        self,
+        state: IncidentState,
+        metric_name: str,
+        target_service: str,
+        labels: dict,
+        current_value: float,
+        history: list[float],
+    ) -> IncidentState:
         is_anomaly, score = self._detect_anomaly(history, current_value)
-
         if not is_anomaly:
             return state
 
@@ -169,7 +266,6 @@ class MonitorAgent(BaseAgent):
             return state
 
         severity = self._classify_severity(score)
-
         alert = AlertEvent(
             alert_name=f"anomaly_{metric_name}",
             severity=severity,
@@ -182,12 +278,9 @@ class MonitorAgent(BaseAgent):
             labels=labels,
             correlation_id=state.incident_id,
         )
-
         state.alert_event = alert
         state.status = "investigating"
-
         logger.info(f"[MonitorAgent] Alert fired: {alert.alert_name} [{severity.value}]")
-
         return state
 
     def _detect_anomaly(self, history: list[float], current: float) -> tuple[bool, float]:

@@ -21,6 +21,9 @@ class SettingsTests(unittest.TestCase):
             "AIOPS_RCA_MIN_CONFIDENCE": "0.8",
             "AIOPS_ANOMALY_MIN_VOTES": "3",
             "AIOPS_DATABASE_URL": "postgresql://aiops:aiops@localhost:5432/aiops",
+            "AIOPS_PROMETHEUS_ENABLED": "true",
+            "AIOPS_PROMETHEUS_URL": "http://prometheus:9090",
+            "AIOPS_PROMETHEUS_MAX_RETRIES": "1",
         }
         with patch.dict(os.environ, overrides):
             config = Settings(_env_file=None)
@@ -34,10 +37,19 @@ class SettingsTests(unittest.TestCase):
             config.database_url,
             "postgresql://aiops:aiops@localhost:5432/aiops",
         )
+        self.assertTrue(config.prometheus_enabled)
+        self.assertEqual(config.prometheus_url, "http://prometheus:9090")
+        self.assertEqual(config.prometheus_max_retries, 1)
 
     def test_invalid_threshold_is_rejected(self):
         with self.assertRaises(ValidationError):
             Settings(_env_file=None, anomaly_min_votes=4)
+
+    def test_invalid_prometheus_configuration_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            Settings(_env_file=None, prometheus_timeout_seconds=0)
+        with self.assertRaises(ValidationError):
+            Settings(_env_file=None, prometheus_max_retries=6)
 
     def test_unimplemented_event_bus_is_rejected(self):
         with self.assertRaises(ValidationError):

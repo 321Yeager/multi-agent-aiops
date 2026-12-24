@@ -71,9 +71,14 @@ class AgentRegressionTests(unittest.IsolatedAsyncioTestCase):
             rca_event=rca,
         )
 
+    @staticmethod
+    def _prime_history(agent, count=6):
+        key = agent._history_key("cpu_usage", "order-service", {"namespace": "production"})
+        agent._history[key] = [10, 11, 10, 12, 9] * count
+
     async def test_normal_metric_does_not_create_alert(self):
         agent = MonitorAgent(self.bus, min_votes=2)
-        agent._history["cpu_usage"] = [10, 11, 10, 12, 9] * 3
+        self._prime_history(agent, count=3)
 
         state = await agent.process(self._metric_state(10.5))
 
@@ -82,7 +87,7 @@ class AgentRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_anomalous_metric_creates_correlated_alert(self):
         agent = MonitorAgent(self.bus, min_votes=2)
-        agent._history["cpu_usage"] = [10, 11, 10, 12, 9] * 6
+        self._prime_history(agent)
 
         state = await agent.process(self._metric_state(100.0))
 
@@ -93,7 +98,7 @@ class AgentRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_duplicate_alert_is_suppressed_within_window(self):
         agent = MonitorAgent(self.bus, min_votes=2)
-        agent._history["cpu_usage"] = [10, 11, 10, 12, 9] * 6
+        self._prime_history(agent)
 
         first = await agent.process(self._metric_state(100.0, "first"))
         second = await agent.process(self._metric_state(100.0, "second"))

@@ -35,8 +35,17 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     openai_base_url: Optional[str] = None
 
-    # Prometheus
+    # Prometheus：关闭时保留演示指标；开启后查询失败会显式报错，不伪造告警
+    prometheus_enabled: bool = False
     prometheus_url: str = "http://localhost:9090"
+    prometheus_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    prometheus_max_retries: int = Field(default=2, ge=0, le=5)
+    prometheus_query_template: str = (
+        '{metric_name="' + '{metric_name}' + '"'
+        + '{service_selector}' + '{namespace_selector}' + '}'
+    )
+    prometheus_range_seconds: int = Field(default=600, ge=60, le=86400)
+    prometheus_step_seconds: float = Field(default=15.0, gt=0, le=300)
 
     # 异常检测配置
     anomaly_min_votes: int = Field(default=2, ge=1, le=3)
@@ -78,6 +87,10 @@ class Settings(BaseSettings):
         "env_file": Path(__file__).resolve().parents[1] / ".env",
         "extra": "ignore",
     }
+
+    @property
+    def prometheus_retry_backoff_seconds(self) -> float:
+        return min(1.0, self.prometheus_timeout_seconds / 5)
 
 
 settings = Settings()

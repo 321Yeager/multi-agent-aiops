@@ -119,6 +119,27 @@ python -m uvicorn api.main:app --reload --port 8000
 
 浏览器打开 → **http://localhost:8000/docs**，你会看到完整的 API 文档界面
 
+### 接入真实 Prometheus
+
+默认 `AIOPS_PROMETHEUS_ENABLED=false`，最简运行使用演示告警。连接真实监控时，在 `python/.env` 中配置：
+
+```dotenv
+AIOPS_PROMETHEUS_ENABLED=true
+AIOPS_PROMETHEUS_URL=http://localhost:9090
+AIOPS_PROMETHEUS_TIMEOUT_SECONDS=5.0
+AIOPS_PROMETHEUS_MAX_RETRIES=2
+AIOPS_PROMETHEUS_QUERY_TEMPLATE='{metric_name="{metric_name}"{service_selector}{namespace_selector}}'
+AIOPS_PROMETHEUS_RANGE_SECONDS=600
+AIOPS_PROMETHEUS_STEP_SECONDS=15.0
+```
+
+启动后可使用 `/docs` 中以下接口：
+
+- `POST /api/v1/prometheus/query_range`：执行 PromQL，返回标准化时间序列。
+- `POST /api/v1/incidents/from-prometheus`：按指标名、服务、命名空间查询并进入完整故障工作流。
+
+真实查询失败时返回错误，不会回退到演示告警。若指标带有 `service`、`namespace` 标签，可按标签筛选；否则可直接传入自定义 PromQL。适配器支持超时、网络错误、HTTP 429/5xx 的有限重试，HTTP 4xx 不重试。
+
 ### 运行回归测试
 
 ```bash
@@ -127,7 +148,7 @@ pip install -r requirements-test.txt
 pytest --cov --cov-report=term-missing
 ```
 
-测试覆盖配置、Incident 持久化、并发隔离、Worker 租约与恢复、Outbox 一致性、Agent 安全门控和 API 核心路径。CI 要求核心代码分支覆盖率不低于 **70%**。
+测试覆盖配置、Incident 持久化、并发隔离、Worker 租约与恢复、Outbox 一致性、Prometheus 适配器、Agent 安全门控和 API 核心路径。Prometheus 测试使用 Mock HTTP 与本地协议测试服务器，不要求外网。CI 要求核心代码分支覆盖率不低于 **70%**。
 
 ### 方式二：完整运行（含 Kafka + Neo4j + Grafana）
 

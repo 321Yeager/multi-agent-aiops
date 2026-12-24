@@ -10,7 +10,7 @@ from typing import Optional
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from models import db_models
 
@@ -51,6 +51,8 @@ def create_database_engine(database_url: Optional[str] = None) -> Engine:
             options["poolclass"] = StaticPool
         else:
             Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
+            # 文件型 SQLite 不保留空闲连接，避免 Windows 测试/重启时文件句柄未释放。
+            options["poolclass"] = NullPool
 
     engine = create_engine(url, **options)
 

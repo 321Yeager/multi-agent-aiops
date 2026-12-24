@@ -11,7 +11,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -20,6 +20,8 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from adapters.prometheus.client import PrometheusClient, PrometheusError
+from adapters.prometheus.query import build_query
 from config.settings import settings
 from core.database import (
     create_database_engine,
@@ -57,12 +59,14 @@ workflow_repository: Optional[WorkflowRepository] = None
 workflow_worker: Optional[WorkflowWorker] = None
 outbox_repository: Optional[OutboxRepository] = None
 outbox_dispatcher: Optional[OutboxDispatcher] = None
+prometheus_client: Optional[PrometheusClient] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global orchestrator, knowledge_graph, database_engine, incident_repository
     global workflow_repository, workflow_worker, outbox_repository, outbox_dispatcher
+    global prometheus_client
 
     database_engine = create_database_engine(settings.database_url)
     init_database(database_engine)
@@ -74,8 +78,19 @@ async def lifespan(app: FastAPI):
     outbox_repository = OutboxRepository(session_factory, settings.outbox_max_attempts)
     outbox_dispatcher = OutboxDispatcher(outbox_repository, event_bus, config=settings)
 
+    prometheus_client = None
+    if settings.prometheus_enabled:
+        prometheus_client = PrometheusClient(
+            settings.prometheus_url,
+            timeout_seconds=settings.prometheus_timeout_seconds,
+            max_retries=settings.prometheus_max_retries,
+            retry_backoff_seconds=settings.prometheus_retry_backoff_seconds,
+        )
+
     await event_bus.start()
-    orchestrator = Orchestrator(event_bus, config=settings)
+    orchestrator = Orchestrator(
+        event_bus, config=settings, prometheus_client=prometheus_client
+    )
     knowledge_graph = create_demo_knowledge_graph()
     workflow_worker = WorkflowWorker(
         workflow_repository, incident_repository, event_bus, config=settings
@@ -90,6 +105,9 @@ async def lifespan(app: FastAPI):
 
     await outbox_dispatcher.stop()
     await workflow_worker.stop()
+    if prometheus_client is not None:
+        await prometheus_client.close()
+        prometheus_client = None
     await event_bus.stop()
     dispose_database(database_engine)
     database_engine = None
@@ -112,6 +130,7 @@ app = FastAPI(
         {"name": "故障处理", "description": "触发并查询多 Agent 故障处理流程"},
         {"name": "服务拓扑", "description": "查询服务依赖关系与故障影响范围"},
         {"name": "异常检测", "description": "使用多种算法检测指标异常"},
+        {"name": "监控接入", "description": "查询 Prometheus 指标并触发真实故障处理"},
         {"name": "Agent 状态", "description": "查看工作流节点与事件总线状态"},
     ],
 )
@@ -156,6 +175,22 @@ class AsyncTriggerRequest(TriggerRequest):
     max_attempts: int = Field(3, ge=1, le=10, title="最大执行次数", description="包含首次执行；耗尽后任务标记为 failed")
 
 
+class PrometheusQueryRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000, title="PromQL 表达式")
+    start: datetime = Field(..., title="范围查询开始时间（必须包含时区）")
+    end: datetime = Field(..., title="范围查询结束时间（必须包含时区）")
+    step: float = Field(15.0, gt=0, le=300, title="采样步长（秒）")
+
+
+class PrometheusIncidentRequest(BaseModel):
+    metric_name: str = Field("cpu_usage_percent", title="指标名称")
+    service: Optional[str] = Field(None, max_length=253, title="服务标签")
+    namespace: Optional[str] = Field(None, max_length=253, title="命名空间标签")
+    query: Optional[str] = Field(None, min_length=1, max_length=2000, title="可选：直接指定 PromQL")
+    range_seconds: Optional[int] = Field(None, ge=60, le=86400, title="历史窗口（秒），默认取配置")
+    step: Optional[float] = Field(None, gt=0, le=300, title="采样步长（秒），默认取配置")
+
+
 class MetricDataRequest(BaseModel):
     values: list[float] = Field(
         ..., title="历史指标数据", description="按时间顺序排列的历史观测值，建议至少提供 20 个数据点"
@@ -197,6 +232,12 @@ async def trigger_incident(request: TriggerRequest | None = None):
             "labels": request.labels or {},
         }
 
+    return await _run_and_save(metadata)
+
+
+async def _run_and_save(metadata: dict[str, Any]):
+    if not orchestrator or not incident_repository:
+        raise HTTPException(status_code=503, detail="Service not initialized")
     state = await orchestrator.run(metadata=metadata)
     workflow = orchestrator.get_workflow_status(state.incident_id)
     # 并发请求共享事件总线，必须按 correlation_id 过滤，不能使用列表切片。
@@ -224,6 +265,76 @@ async def trigger_incident(request: TriggerRequest | None = None):
     except IncidentConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result
+
+
+@app.post(
+    "/api/v1/prometheus/query_range",
+    tags=["监控接入"],
+    summary="查询 Prometheus 时间序列",
+    description="执行 PromQL 范围查询并返回标准化时间序列；NaN、Inf 和格式错误的样本会被跳过并计数。",
+    response_description="标准化指标序列与跳过的样本数",
+)
+async def query_prometheus_range(request: PrometheusQueryRequest):
+    if not prometheus_client:
+        raise HTTPException(status_code=503, detail="Prometheus adapter is disabled")
+    try:
+        result = await prometheus_client.query_range(
+            request.query, request.start, request.end, request.step
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PrometheusError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "result_type": result.result_type,
+        "skipped_samples": result.skipped_samples,
+        "series": [
+            {
+                "labels": item.labels,
+                "samples": [
+                    {
+                        "timestamp": sample.timestamp.isoformat() if sample.timestamp else None,
+                        "value": sample.value,
+                    }
+                    for sample in item.samples
+                ],
+            }
+            for item in result.series
+        ],
+    }
+
+
+@app.post(
+    "/api/v1/incidents/from-prometheus",
+    tags=["故障处理"],
+    summary="从 Prometheus 指标触发故障处理",
+    description="按服务和命名空间构建 PromQL，使用历史范围计算基线；查询失败不会回退到演示告警。",
+)
+async def trigger_from_prometheus(request: PrometheusIncidentRequest):
+    if not prometheus_client:
+        raise HTTPException(status_code=503, detail="Prometheus adapter is disabled")
+    end = datetime.now(timezone.utc)
+    try:
+        promql = request.query or build_query(
+            request.metric_name,
+            request.service,
+            request.namespace,
+            settings.prometheus_query_template,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    spec = {
+        "metric_name": request.metric_name,
+        "service": request.service,
+        "namespace": request.namespace,
+        "query": promql,
+        "start": end - timedelta(
+            seconds=request.range_seconds or settings.prometheus_range_seconds
+        ),
+        "end": end,
+        "step": request.step or settings.prometheus_step_seconds,
+    }
+    return await _run_and_save({"prometheus_query": spec})
 
 
 @app.post(

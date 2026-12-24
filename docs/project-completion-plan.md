@@ -1146,9 +1146,12 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ### P1-01：Prometheus 适配器
 
-- 文件：新增 `python/adapters/prometheus/client.py`
-- 内容：查询指标、时间序列标准化、超时与重试
-- 验收：Mock 与测试 Prometheus 均通过
+- 文件：新增 `python/adapters/prometheus/client.py`、`python/adapters/prometheus/query.py`
+- 内容：即时/范围 PromQL 查询、vector/matrix/scalar 标准化、UTC 时间戳、NaN/Inf 与畸形样本过滤、超时、网络错误、HTTP 429/5xx 有限重试；HTTP 4xx 不重试
+- 接入：新增 `POST /api/v1/prometheus/query_range` 和 `POST /api/v1/incidents/from-prometheus`；支持配置指标模板、服务/命名空间选择器、历史窗口和步长；Monitor 使用范围数据建立基线并生成关联告警
+- 可靠性：真实查询失败显式返回错误，不回退到演示告警；仅关闭适配器时保留 Demo。监控历史按指标、服务和标签隔离，重复时间戳不会重复计入基线
+- 验收：89 项自动化测试通过，核心代码分支覆盖率 80.68%；Mock HTTP 与本地 Prometheus 协议测试服务器均通过，完整故障工作流与时间线持久化通过
+- 边界：本阶段未启动真实 Prometheus 二进制或容器，测试服务器验证的是 HTTP API 协议兼容性；Alertmanager Webhook 属于 P1-02
 
 ### P1-02：告警 Webhook
 
