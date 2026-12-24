@@ -1127,9 +1127,14 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ### P0-05：Outbox 事件
 
-- 文件：新增 `python/core/outbox.py`
-- 内容：业务状态与事件同事务写入，Worker 发布
-- 验收：故障状态与事件不会出现单边成功
+- 状态：已完成基础实现（2026-12-24）
+- 文件：新增 `python/core/outbox.py`、`python/repositories/outbox_repository.py`
+- 内容：Incident 时间线与 Outbox 事件共用同一数据库事务；独立 Dispatcher 原子领取、租约续约、fencing、指数退避重试和崩溃重领
+- 发布路径：Agent 只更新领域状态，不再直接发布事件；同步 API 与异步 Worker 完成后统一由 Outbox 发布
+- 接口：新增 `GET /api/v1/outbox/status`，返回 pending、publishing、published、failed 数量
+- 配置：`AIOPS_OUTBOX_ENABLED`、`AIOPS_OUTBOX_POLL_INTERVAL`、`AIOPS_OUTBOX_LEASE_SECONDS`、`AIOPS_OUTBOX_MAX_ATTEMPTS`
+- 验收：业务回滚时 Outbox 同步回滚，Outbox 失败时任务不完成；发布崩溃、失败重试、重启积压处理均通过；45 项自动化测试通过
+- 边界：采用至少一次投递，消费端必须按 `event_id` 幂等；当前仍使用内存总线，Kafka 接入未完成
 
 ### P0-06：核心回归测试
 

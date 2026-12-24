@@ -184,7 +184,6 @@ class RCAAgent(BaseAgent):
         )
 
         state.rca_event = rca_event
-        await self.event_bus.publish("aiops.events", rca_event)
 
         logger.info(
             f"[RCAAgent] Root cause: {root_cause} (confidence: {confidence:.2f})"

@@ -6,14 +6,18 @@
 import logging
 from contextlib import nullcontext
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from config.settings import settings
+from core.outbox import topic_for_event
+from core.result_builder import build_incident_events
 from models.db_models import AlertRecord, IncidentEventRecord, IncidentRecord
 from models.events import IncidentState
+from repositories.outbox_repository import OutboxRepository
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +44,14 @@ def _parse_timestamp(value: Any) -> datetime:
 
 
 class IncidentRepository:
-    def __init__(self, session_factory):
+    def __init__(
+        self,
+        session_factory,
+        topic_for: Optional[Callable[[str], str]] = None,
+    ):
         self._session_factory = session_factory
+        self._topic_for = topic_for or (lambda event_type: topic_for_event(event_type, settings))
+        self._outbox = OutboxRepository(session_factory)
 
     def save(
         self,
@@ -52,6 +62,8 @@ class IncidentRepository:
         session: Optional[Session] = None,
     ) -> None:
         """保存故障主档；传入 session 时参与调用方事务，由调用方提交。"""
+        # Agent 只更新领域状态，统一在事务提交后由 Outbox 发布，避免绕过可靠性边界。
+        events = events or build_incident_events(state)
         owns_session = session is None
         context = self._session_factory() if owns_session else nullcontext(session)
         state_payload = state.model_dump(mode="json")
@@ -111,23 +123,26 @@ class IncidentRepository:
                     payload_json=payload,
                 ))
 
+            completion_event = {
+                "event_id": f"{state.incident_id}-workflow-completed",
+                "event_type": "workflow.completed",
+                "source_agent": "orchestrator",
+                "correlation_id": state.incident_id,
+                "timestamp": state.updated_at.isoformat(),
+                "status": state.status,
+                "workflow": workflow,
+            }
             session.add(IncidentEventRecord(
                 incident_id=state.incident_id,
-                event_id=f"{state.incident_id}-workflow-completed",
+                event_id=completion_event["event_id"],
                 event_type="workflow.completed",
                 source_agent="orchestrator",
                 correlation_id=state.incident_id,
                 occurred_at=_as_utc(state.updated_at),
-                payload_json={
-                    "event_id": f"{state.incident_id}-workflow-completed",
-                    "event_type": "workflow.completed",
-                    "source_agent": "orchestrator",
-                    "correlation_id": state.incident_id,
-                    "timestamp": state.updated_at.isoformat(),
-                    "status": state.status,
-                    "workflow": workflow,
-                },
+                payload_json=completion_event,
             ))
+            # 关键一致性边界：时间线与 Outbox 共用当前 Session，随业务状态一起提交或回滚。
+            self._outbox.stage(session, events, self._topic_for, completion_event)
             if owns_session:
                 session.commit()
             logger.info("故障已持久化：%s，事件数=%d", state.incident_id, len(events) + 1)

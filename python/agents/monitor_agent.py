@@ -186,7 +186,6 @@ class MonitorAgent(BaseAgent):
         state.alert_event = alert
         state.status = "investigating"
 
-        await self.event_bus.publish("aiops.alerts", alert)
         logger.info(f"[MonitorAgent] Alert fired: {alert.alert_name} [{severity.value}]")
 
         return state
@@ -245,5 +244,4 @@ class MonitorAgent(BaseAgent):
         )
         state.alert_event = alert
         state.status = "investigating"
-        await self.event_bus.publish("aiops.alerts", alert)
         return state

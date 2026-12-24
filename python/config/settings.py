@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     worker_lease_seconds: int = Field(default=30, ge=3, le=300)
     worker_max_attempts: int = Field(default=3, ge=1, le=10)
 
+    # Outbox：与业务事务同库，独立轮询发布；至少一次投递由消费端按 event_id 幂等
+    outbox_enabled: bool = True
+    outbox_poll_interval: float = Field(default=0.2, gt=0, le=60)
+    outbox_lease_seconds: int = Field(default=30, ge=3, le=300)
+    outbox_max_attempts: int = Field(default=5, ge=1, le=20)
+
     # Agent 配置
     monitor_check_interval: int = Field(default=30, gt=0)
     rca_max_depth: int = Field(default=5, gt=0)

@@ -36,8 +36,10 @@ from repositories.incident_repository import (
     IncidentNotFoundError,
     IncidentRepository,
 )
+from repositories.outbox_repository import OutboxRepository
 from repositories.workflow_repository import WorkflowConflictError, WorkflowRepository
 from workers.workflow_worker import WorkflowWorker
+from core.outbox import OutboxDispatcher, topic_for_event
 from models.time_series import EnsembleDetector, generate_demo_metrics
 
 logging.basicConfig(
@@ -53,18 +55,24 @@ database_engine = None
 incident_repository: Optional[IncidentRepository] = None
 workflow_repository: Optional[WorkflowRepository] = None
 workflow_worker: Optional[WorkflowWorker] = None
+outbox_repository: Optional[OutboxRepository] = None
+outbox_dispatcher: Optional[OutboxDispatcher] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global orchestrator, knowledge_graph, database_engine, incident_repository
-    global workflow_repository, workflow_worker
+    global workflow_repository, workflow_worker, outbox_repository, outbox_dispatcher
 
     database_engine = create_database_engine(settings.database_url)
     init_database(database_engine)
     session_factory = create_session_factory(database_engine)
-    incident_repository = IncidentRepository(session_factory)
+    incident_repository = IncidentRepository(
+        session_factory, topic_for=lambda event_type: topic_for_event(event_type, settings)
+    )
     workflow_repository = WorkflowRepository(session_factory, settings.worker_lease_seconds)
+    outbox_repository = OutboxRepository(session_factory, settings.outbox_max_attempts)
+    outbox_dispatcher = OutboxDispatcher(outbox_repository, event_bus, config=settings)
 
     await event_bus.start()
     orchestrator = Orchestrator(event_bus, config=settings)
@@ -74,10 +82,13 @@ async def lifespan(app: FastAPI):
     )
     if settings.worker_enabled:
         await workflow_worker.start()
+    if settings.outbox_enabled:
+        await outbox_dispatcher.start()
 
     logger.info("AIOps Multi-Agent System started，数据库=%s", database_engine.url.render_as_string(hide_password=True))
     yield
 
+    await outbox_dispatcher.stop()
     await workflow_worker.stop()
     await event_bus.stop()
     dispose_database(database_engine)
@@ -85,6 +96,8 @@ async def lifespan(app: FastAPI):
     incident_repository = None
     workflow_repository = None
     workflow_worker = None
+    outbox_repository = None
+    outbox_dispatcher = None
     logger.info("AIOps Multi-Agent System stopped")
 
 
@@ -444,6 +457,18 @@ async def get_agent_status(
         "workflow_nodes": orchestrator.get_workflow_status(incident_id) if orchestrator else [],
         "event_log_size": len(event_bus.get_event_log()) if hasattr(event_bus, "get_event_log") else 0,
     }
+
+
+@app.get(
+    "/api/v1/outbox/status",
+    tags=["系统"],
+    summary="查询 Outbox 发布状态",
+    description="返回待发布、发布中、已发布和投递失败的事件数量，用于检查事件积压。",
+)
+async def get_outbox_status():
+    if not outbox_repository:
+        raise HTTPException(status_code=503, detail="Outbox not initialized")
+    return await asyncio.to_thread(outbox_repository.summary)
 
 
 @app.get(

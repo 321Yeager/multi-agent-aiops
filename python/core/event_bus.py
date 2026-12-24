@@ -16,9 +16,20 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Callable, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 logger = logging.getLogger(__name__)
+
+
+class EventMessage(BaseModel):
+    """内存与 Kafka 总线共用的通用事件信封。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    event_id: str
+    event_type: str
+    source_agent: str = "unknown"
+    correlation_id: str
 
 
 class EventBus(ABC):
@@ -27,6 +38,10 @@ class EventBus(ABC):
     @abstractmethod
     async def publish(self, topic: str, event: BaseModel) -> None:
         """发布事件到指定 topic"""
+
+    async def publish_payload(self, topic: str, payload: dict[str, Any]) -> None:
+        """将 Outbox 中恢复的字典事件校验后发布到统一总线接口。"""
+        await self.publish(topic, EventMessage.model_validate(payload))
 
     @abstractmethod
     async def subscribe(

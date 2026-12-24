@@ -220,7 +220,6 @@ class HealAgent(BaseAgent):
         state.heal_event = heal_event
         state.status = "healing"
 
-        await self.event_bus.publish("aiops.commands", heal_event)
 
         logger.info(
             f"[HealAgent] Action: {action_type} [{playbook_level.value}] "

@@ -189,7 +189,6 @@ class ChangeAgent(BaseAgent):
         else:
             state.status = "pending_approval"
 
-        await self.event_bus.publish("aiops.audit", change_event)
 
         logger.info(
             f"[ChangeAgent] {approval_status.upper()}: {heal.action_type} "
