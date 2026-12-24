@@ -1138,9 +1138,11 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ### P0-06：核心回归测试
 
-- 文件：`python/tests/`
-- 内容：正常、异常、低置信度、审批拒绝、重试、幂等
-- 验收：CI 全绿，核心路径覆盖率达到目标
+- 文件：新增 `python/pytest.ini`、`python/.coveragerc`、`python/requirements-core.txt`、`python/requirements-test.txt`、`.github/workflows/python-tests.yml`
+- 内容：统一 pytest 入口，拆分核心运行依赖与测试依赖；增加 Agent 正常/异常、低置信度、熔断、爆炸半径、审批门控、API 校验、Outbox 幂等等回归场景
+- 覆盖：配置、Incident 持久化、并发隔离、Worker 租约与恢复、Outbox 一致性、Agent 安全门控和 API 核心路径
+- 验收：62 项自动化测试通过，核心代码分支覆盖率 79.75%，超过 70% 门槛；GitHub Actions 在 Python 3.13 上自动执行测试并上传覆盖率报告
+- 边界：当前覆盖率为行与分支覆盖，不代表真实告警准确率；Java/Go 模块的测试体系在后续阶段补齐
 
 ### P1-01：Prometheus 适配器
 

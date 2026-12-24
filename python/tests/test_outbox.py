@@ -156,6 +156,31 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
             first["event_id"], "publisher-b", self.outbox.get_execution(first["event_id"])["run_token"]
         ))
 
+    async def test_staging_the_same_event_twice_is_idempotent(self):
+        event = {
+            "event_id": "duplicate-event",
+            "event_type": "alert.fired",
+            "source_agent": "monitor",
+            "correlation_id": "duplicate-incident",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        state = IncidentState(incident_id="duplicate-incident")
+        self.incidents.save(
+            state,
+            {"incident_id": state.incident_id, "status": state.status},
+            [],
+            [],
+        )
+        with self.session_factory() as session:
+            self.outbox.stage(session, [event], lambda event_type: "aiops.alerts")
+            self.outbox.stage(session, [event], lambda event_type: "aiops.alerts")
+            session.commit()
+
+        # Incident 保存时会生成一条 workflow.completed；重复事件只能再新增一条。
+        self.assertEqual(self.outbox.summary()["total"], 2)
+        self.assertEqual(self.outbox.summary()["pending"], 2)
+        self.assertIsNotNone(self.outbox.get_execution("duplicate-event"))
+
     async def test_exhausted_publish_attempts_are_visible_as_failed(self):
         state, workflow = await self._completed_state()
         self.incidents.save(

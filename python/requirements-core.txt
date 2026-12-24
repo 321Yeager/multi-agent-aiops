@@ -1,0 +1,10 @@
+# Core runtime dependencies used by the API, agents, persistence, and tests.
+fastapi==0.115.12
+uvicorn==0.34.2
+pydantic==2.11.1
+pydantic-settings>=2.8,<3
+sqlalchemy>=2.0,<3
+psycopg[binary]>=3.2,<4
+numpy==2.2.4
+scikit-learn==1.6.1
+httpx==0.28.1

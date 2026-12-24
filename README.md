@@ -107,17 +107,27 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/bcefghj/multi-agent-aiops.git
+git clone https://github.com/321Yeager/multi-agent-aiops.git
 cd multi-agent-aiops/python
 
-# 安装依赖（只装必要的，不需要 Kafka/Neo4j）
-pip install fastapi uvicorn pydantic pydantic-settings numpy scikit-learn structlog
+# 安装核心依赖（不需要 Kafka/Neo4j）
+pip install -r requirements-core.txt
 
 # 启动服务
 python -m uvicorn api.main:app --reload --port 8000
 ```
 
 浏览器打开 → **http://localhost:8000/docs**，你会看到完整的 API 文档界面
+
+### 运行回归测试
+
+```bash
+cd python
+pip install -r requirements-test.txt
+pytest --cov --cov-report=term-missing
+```
+
+测试覆盖配置、Incident 持久化、并发隔离、Worker 租约与恢复、Outbox 一致性、Agent 安全门控和 API 核心路径。CI 要求核心代码分支覆盖率不低于 **70%**。
 
 ### 方式二：完整运行（含 Kafka + Neo4j + Grafana）
 

@@ -1,12 +1,4 @@
-# Core
-fastapi==0.115.12
-uvicorn==0.34.2
-pydantic==2.11.1
-pydantic-settings>=2.8,<3
-
-# Persistence
-sqlalchemy>=2.0,<3
-psycopg[binary]>=3.2,<4
+-r requirements-core.txt
 
 # Agent Framework
 langgraph==0.3.34
@@ -21,8 +13,6 @@ neo4j==5.28.1
 
 # Time Series Analysis
 prophet==1.1.6
-scikit-learn==1.6.1
-numpy==2.2.4
 pandas==2.2.3
 
 # Vector Database (RAG)
@@ -33,10 +23,5 @@ prometheus-client==0.22.0
 
 # Utilities
 python-dotenv==1.1.0
-httpx==0.28.1
 structlog==25.1.0
 tenacity==9.1.2
-
-# Testing
-pytest==8.3.5
-pytest-asyncio==0.25.3
